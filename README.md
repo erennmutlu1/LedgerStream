@@ -46,6 +46,15 @@ k6 run load-tests/k6/transfers.js
 dotnet run -c Release --project benchmarks/LedgerStream.Benchmarks
 ```
 
+Measured on Apple M3 (.NET 10.0.7, Arm64 RyuJIT, `BenchmarkDotNet v0.14.0`):
+
+| Method | Mean | Ratio | Gen0 | Allocated | Alloc Ratio |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `NaiveStringInterpolation` | 284.0 ns | 1.00 | 0.0820 | 688 B | 1.00 |
+| `SpanZeroIntermediateAlloc` | 265.2 ns | 0.93 | 0.0181 | 152 B | 0.22 |
+
+`SpanZeroIntermediateAlloc` eliminates intermediate string/byte-array allocations via `stackalloc` + `SHA256.TryHashData` (77.9% less heap allocation; the remaining 152 B is solely the returned hex `string`).
+
 ## Key API Endpoints
 
 | Method | Path | Description |
