@@ -134,6 +134,7 @@ app.MapPost("/api/transfers", async (
     PostTransferHttpRequest request,
     ILedgerService ledgerService,
     IOutboxDispatcher outboxDispatcher,
+    IChaosController chaosController,
     IConfiguration configuration,
     CancellationToken ct) =>
 {
@@ -157,7 +158,11 @@ app.MapPost("/api/transfers", async (
     if (result.Status == TransferStatus.Completed &&
         configuration.GetValue<bool>("Outbox:InlineDispatchInApi", true))
     {
-        await outboxDispatcher.DispatchPendingAsync(10, ct);
+        int attempts = chaosController.GetState().SimulateKafkaOutage ? 3 : 1;
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            await outboxDispatcher.DispatchPendingAsync(10, ct);
+        }
     }
 
     return result.Status switch
