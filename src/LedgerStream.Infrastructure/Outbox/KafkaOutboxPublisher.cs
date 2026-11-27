@@ -13,7 +13,7 @@ public sealed class KafkaOutboxPublisher(
     ILogger<KafkaOutboxPublisher> logger) : IOutboxPublisher, IDisposable
 {
     private readonly string? _bootstrapServers = configuration["Kafka:BootstrapServers"];
-    private readonly string _topic = configuration["Kafka:Topic"] ?? "ledgerstream.transfers";
+    private readonly string _topic = configuration["Kafka:Topic"] ?? "ledger.events";
     private readonly Lock _producerLock = new();
     private IProducer<string, string>? _producer;
 

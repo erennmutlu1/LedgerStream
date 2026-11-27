@@ -18,19 +18,21 @@ public static class ServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configuration);
 
-        string? postgresConnection = configuration.GetConnectionString("Postgres");
-        if (!string.IsNullOrWhiteSpace(postgresConnection))
+        services.AddDbContext<LedgerDbContext>((sp, options) =>
         {
-            services.AddDbContext<LedgerDbContext>(options =>
-                options.UseNpgsql(postgresConnection));
-        }
-        else
-        {
-            string sqliteConnection = configuration.GetConnectionString("Sqlite")
-                ?? "Data Source=ledgerstream.db";
-            services.AddDbContext<LedgerDbContext>(options =>
-                options.UseSqlite(sqliteConnection));
-        }
+            var cfg = sp.GetRequiredService<IConfiguration>();
+            string? postgresConnection = cfg.GetConnectionString("Postgres");
+            if (!string.IsNullOrWhiteSpace(postgresConnection))
+            {
+                options.UseNpgsql(postgresConnection);
+            }
+            else
+            {
+                string sqliteConnection = cfg.GetConnectionString("Sqlite")
+                    ?? "Data Source=ledgerstream.db";
+                options.UseSqlite(sqliteConnection);
+            }
+        });
 
         services.AddSingleton<IChaosController, ChaosController>();
         services.AddScoped<ILedgerService, LedgerService>();

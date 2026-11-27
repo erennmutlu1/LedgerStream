@@ -7,12 +7,15 @@ using LedgerStream.Core.Contracts;
 using LedgerStream.Core.Entities;
 using LedgerStream.Infrastructure.DependencyInjection;
 using LedgerStream.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddProblemDetails();
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -52,6 +55,28 @@ builder.Services.AddOpenTelemetry()
 
 var app = builder.Build();
 
+app.UseExceptionHandler(exceptionHandlerApp =>
+{
+    exceptionHandlerApp.Run(async context =>
+    {
+        var exception = context.Features.Get<IExceptionHandlerFeature>()?.Error;
+        int statusCode = exception switch
+        {
+            InvalidOperationException ex when ex.Message.Contains("chaos", StringComparison.OrdinalIgnoreCase)
+                => StatusCodes.Status503ServiceUnavailable,
+            _ => StatusCodes.Status500InternalServerError
+        };
+
+        context.Response.StatusCode = statusCode;
+        await Results.Problem(
+            statusCode: statusCode,
+            title: statusCode == StatusCodes.Status503ServiceUnavailable
+                ? "Service Unavailable"
+                : "An unexpected error occurred.",
+            detail: exception?.Message).ExecuteAsync(context);
+    });
+});
+
 app.UseCors("ViteDev");
 
 await EnsureDatabaseSeededAsync(app.Services);
@@ -76,21 +101,40 @@ app.MapPost("/api/accounts", async (
     ILedgerService ledgerService,
     CancellationToken ct) =>
 {
-    var account = await ledgerService.CreateAccountAsync(
-        request.Code,
-        request.Name,
-        request.Currency,
-        request.InitialBalanceMinorUnits,
-        request.AllowNegativeBalance,
-        ct);
+    try
+    {
+        var account = await ledgerService.CreateAccountAsync(
+            request.Code,
+            request.Name,
+            request.Currency,
+            request.InitialBalanceMinorUnits,
+            request.AllowNegativeBalance,
+            ct);
 
-    return Results.Created($"/api/accounts/{account.Id}", account);
+        return Results.Created($"/api/accounts/{account.Id}", account);
+    }
+    catch (DbUpdateException)
+    {
+        return Results.Problem(
+            statusCode: StatusCodes.Status409Conflict,
+            title: "Account already exists",
+            detail: $"An account with code '{request.Code}' already exists.");
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.Problem(
+            statusCode: StatusCodes.Status400BadRequest,
+            title: "Invalid account request",
+            detail: ex.Message);
+    }
 });
 
 app.MapPost("/api/transfers", async (
     HttpContext httpContext,
     PostTransferHttpRequest request,
     ILedgerService ledgerService,
+    IOutboxDispatcher outboxDispatcher,
+    IConfiguration configuration,
     CancellationToken ct) =>
 {
     var headerKey = httpContext.Request.Headers["Idempotency-Key"].FirstOrDefault();
@@ -109,6 +153,12 @@ app.MapPost("/api/transfers", async (
         TraceParent: Activity.Current?.Id);
 
     var result = await ledgerService.PostTransferAsync(command, ct);
+
+    if (result.Status == TransferStatus.Completed &&
+        configuration.GetValue<bool>("Outbox:InlineDispatchInApi", true))
+    {
+        await outboxDispatcher.DispatchPendingAsync(10, ct);
+    }
 
     return result.Status switch
     {
@@ -195,19 +245,64 @@ static async Task EnsureDatabaseSeededAsync(IServiceProvider services)
     if (!await db.Accounts.AnyAsync())
     {
         var ledgerService = scope.ServiceProvider.GetRequiredService<ILedgerService>();
-        await ledgerService.CreateAccountAsync(
+        var outboxDispatcher = scope.ServiceProvider.GetRequiredService<IOutboxDispatcher>();
+
+        var treasury = await ledgerService.CreateAccountAsync(
             code: "TREASURY-USD",
             name: "Treasury Operating Account (USD)",
             currency: "USD",
             initialBalanceMinorUnits: 1_000_000_00,
             allowNegativeBalance: false);
 
-        await ledgerService.CreateAccountAsync(
+        var escrow = await ledgerService.CreateAccountAsync(
+            code: "ESCROW-USD",
+            name: "Escrow Clearing Account (USD)",
+            currency: "USD",
+            initialBalanceMinorUnits: 0,
+            allowNegativeBalance: false);
+
+        var settlement = await ledgerService.CreateAccountAsync(
             code: "SETTLEMENT-USD",
             name: "Merchant Settlement Account (USD)",
             currency: "USD",
             initialBalanceMinorUnits: 0,
             allowNegativeBalance: false);
+
+        var fees = await ledgerService.CreateAccountAsync(
+            code: "FEES-USD",
+            name: "Platform Fee Revenue (USD)",
+            currency: "USD",
+            initialBalanceMinorUnits: 0,
+            allowNegativeBalance: false);
+
+        await ledgerService.PostTransferAsync(new TransferCommand(
+            IdempotencyKey: "SEED-TX-001",
+            SourceAccountId: treasury.Id,
+            DestinationAccountId: escrow.Id,
+            AmountMinorUnits: 12_500_00,
+            Currency: "USD",
+            ReferenceId: "SEED-TX-001",
+            Description: "Initial treasury funding to escrow"));
+
+        await ledgerService.PostTransferAsync(new TransferCommand(
+            IdempotencyKey: "SEED-TX-002",
+            SourceAccountId: escrow.Id,
+            DestinationAccountId: settlement.Id,
+            AmountMinorUnits: 11_950_00,
+            Currency: "USD",
+            ReferenceId: "SEED-TX-002",
+            Description: "Escrow release to merchant settlement"));
+
+        await ledgerService.PostTransferAsync(new TransferCommand(
+            IdempotencyKey: "SEED-TX-003",
+            SourceAccountId: settlement.Id,
+            DestinationAccountId: fees.Id,
+            AmountMinorUnits: 358_50,
+            Currency: "USD",
+            ReferenceId: "SEED-TX-003",
+            Description: "Platform settlement fee"));
+
+        await outboxDispatcher.DispatchPendingAsync(20);
     }
 }
 

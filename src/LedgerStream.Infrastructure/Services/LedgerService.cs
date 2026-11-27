@@ -267,6 +267,7 @@ public sealed class LedgerService(
         catch (DbUpdateConcurrencyException)
         {
             await transaction.RollbackAsync(cancellationToken);
+            dbContext.ChangeTracker.Clear();
             return new TransferResult(
                 TransferStatus.Conflict,
                 null,
@@ -277,6 +278,7 @@ public sealed class LedgerService(
         catch (DbUpdateException)
         {
             await transaction.RollbackAsync(cancellationToken);
+            dbContext.ChangeTracker.Clear();
 
             var raceRecord = await dbContext.IdempotencyRecords
                 .AsNoTracking()

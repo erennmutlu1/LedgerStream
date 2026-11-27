@@ -6,11 +6,13 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\LedgerStream.Api\LedgerStream.Api.csproj" />
     <ProjectReference Include="..\..\src\LedgerStream.Core\LedgerStream.Core.csproj" />
     <ProjectReference Include="..\..\src\LedgerStream.Infrastructure\LedgerStream.Infrastructure.csproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="Testcontainers.Kafka" />
     <PackageReference Include="Testcontainers.PostgreSql" />
