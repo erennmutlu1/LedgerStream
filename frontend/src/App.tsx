@@ -15,12 +15,15 @@ import {
   fetchChaos,
   fetchJournals,
   fetchOutbox,
+  getApiMode,
   postTransfer,
   probeLiveApi,
   replayDlq,
   runReconcile,
   updateChaos,
 } from './api';
+import { AccountSelect } from './components/AccountSelect';
+import { translations, type Lang } from './i18n';
 import type {
   Account,
   ChaosState,
@@ -29,7 +32,6 @@ import type {
   PostTransferRequest,
   ReconciliationReport,
   TransferResult,
-  TransferStatus,
 } from './types';
 
 function newIdempotencyKey(): string {
@@ -37,35 +39,23 @@ function newIdempotencyKey(): string {
   return `idem-${Date.now()}-${rand}`;
 }
 
-function formatMinorUnits(minor: number, currency = 'USD'): string {
-  const major = (minor / 100).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-  return `${major} ${currency}`;
+export function parseMinorUnits(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^\d+([.,]\d+)?$/.test(trimmed)) return null;
+  const normalized = trimmed.replace(',', '.');
+  const [wholePart, fracPart = ''] = normalized.split('.');
+  if (fracPart.length > 2) return null;
+  const paddedFrac = fracPart.padEnd(2, '0');
+  const minor = Number(wholePart) * 100 + Number(paddedFrac);
+  if (!Number.isSafeInteger(minor) || minor <= 0) return null;
+  return minor;
 }
 
-function getStatusSubtitle(status: TransferStatus): string {
-  switch (status) {
-    case 'Completed':
-      return 'New balanced journal entry committed.';
-    case 'DuplicateReplayed':
-      return 'Cached response returned; balances unchanged.';
-    case 'IdempotencyKeyPayloadMismatch':
-      return 'Payload mismatch; original transfer preserved.';
-    case 'ServerError':
-      return 'Transient server error; no ledger changes committed.';
-    case 'InsufficientFunds':
-      return 'Source account balance too low; transfer rejected.';
-    case 'InvalidRequest':
-      return 'Request validation failed; no changes committed.';
-    case 'CurrencyMismatch':
-      return 'Account currency mismatch; transfer rejected.';
-    case 'AccountNotFound':
-      return 'Source or destination account not found.';
-    case 'Conflict':
-      return 'Concurrency or state conflict; retry with fresh state.';
-  }
+function formatMinorPlain(minor: number): string {
+  const whole = Math.floor(minor / 100);
+  const frac = String(minor % 100).padStart(2, '0');
+  return `${whole}.${frac}`;
 }
 
 function formatUtc(iso: string): string {
@@ -74,11 +64,22 @@ function formatUtc(iso: string): string {
   return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('ledgerstream-theme');
     return saved === 'dark' ? 'dark' : 'light';
   });
+
+  const [lang, setLang] = useState<Lang>(() => {
+    const saved = localStorage.getItem('ledgerstream-lang');
+    return saved === 'tr' ? 'tr' : 'en';
+  });
+
+  const t = translations[lang];
 
   const [mode, setMode] = useState<'live' | 'offline'>('live');
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -123,6 +124,15 @@ export default function App() {
     localStorage.setItem('ledgerstream-theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    localStorage.setItem('ledgerstream-lang', lang);
+  }, [lang]);
+
+  const transferableAccounts = useMemo(
+    () => accounts.filter((a) => a.code !== 'SYSTEM:OPENING' && a.kind !== 'Equity'),
+    [accounts]
+  );
+
   const refreshAll = useCallback(async () => {
     const [accRes, jrnRes, outRes, chsRes] = await Promise.all([
       fetchAccounts(),
@@ -131,21 +141,25 @@ export default function App() {
       fetchChaos(),
     ]);
 
-    setMode(accRes.mode);
+    setMode(getApiMode());
     setAccounts(accRes.data);
     setJournals(jrnRes.data);
     setOutboxSummary(outRes.data.summary);
     setChaos(chsRes.data);
 
-    setSourceId((prev) => {
-      if (prev && accRes.data.some((a) => a.id === prev)) return prev;
-      return accRes.data.find((a) => a.code === 'TREASURY-USD')?.id ?? accRes.data[0]?.id ?? '';
-    });
+    const eligible = accRes.data.filter(
+      (a) => a.code !== 'SYSTEM:OPENING' && a.kind !== 'Equity'
+    );
 
-    setDestId((prev) => {
-      if (prev && accRes.data.some((a) => a.id === prev)) return prev;
-      return accRes.data.find((a) => a.code === 'SETTLEMENT-USD')?.id ?? accRes.data[1]?.id ?? '';
-    });
+    const defaultSrc =
+      eligible.find((a) => a.code === 'TREASURY-USD')?.id ?? eligible[0]?.id ?? '';
+    const defaultDst =
+      eligible.find((a) => a.code === 'SETTLEMENT-USD')?.id ??
+      eligible.find((a) => a.id !== defaultSrc)?.id ??
+      '';
+
+    setSourceId((prev) => (prev && eligible.some((a) => a.id === prev) ? prev : defaultSrc));
+    setDestId((prev) => (prev && eligible.some((a) => a.id === prev) ? prev : defaultDst));
   }, []);
 
   useEffect(() => {
@@ -169,20 +183,35 @@ export default function App() {
     setReconciling(true);
     try {
       const res = await runReconcile();
-      setMode(res.mode);
+      setMode(getApiMode());
       setReconcileReport(res.data);
     } finally {
       setReconciling(false);
     }
   };
 
-  const srcAccount = useMemo(() => accounts.find((a) => a.id === sourceId), [accounts, sourceId]);
+  const srcAccount = useMemo(
+    () => transferableAccounts.find((a) => a.id === sourceId),
+    [transferableAccounts, sourceId]
+  );
+
+  const parsedAmountMinor = useMemo(() => parseMinorUnits(amountInput), [amountInput]);
+  const isAmountInvalid = parsedAmountMinor === null;
+  const isSameAccount = Boolean(sourceId && destId && sourceId === destId);
+  const canSubmit =
+    !submitting &&
+    !scenarioRunning &&
+    !isAmountInvalid &&
+    !isSameAccount &&
+    Boolean(sourceId) &&
+    Boolean(destId) &&
+    Boolean(idempotencyKey.trim());
 
   const executeTransfer = async (req: PostTransferRequest) => {
     setSubmitting(true);
     try {
       const res = await postTransfer(req);
-      setMode(res.mode);
+      setMode(getApiMode());
       setTransferMeta({
         result: res.data,
         httpStatus: res.httpStatus,
@@ -195,6 +224,13 @@ export default function App() {
       }
 
       await refreshAll();
+
+      if (res.data.status === 'Completed') {
+        const recRes = await runReconcile();
+        setMode(getApiMode());
+        setReconcileReport(recRes.data);
+      }
+
       return res;
     } finally {
       setSubmitting(false);
@@ -203,14 +239,13 @@ export default function App() {
 
   const handleSubmitTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    const parsedMajor = Number.parseFloat(amountInput);
-    const amountMinorUnits = Number.isFinite(parsedMajor) ? Math.round(parsedMajor * 100) : 0;
+    if (parsedAmountMinor === null || isSameAccount || !sourceId || !destId) return;
 
     await executeTransfer({
       idempotencyKey: idempotencyKey.trim(),
       sourceAccountId: sourceId,
       destinationAccountId: destId,
-      amountMinorUnits,
+      amountMinorUnits: parsedAmountMinor,
       currency: srcAccount?.currency ?? 'USD',
       referenceId: referenceId.trim() || undefined,
       description: 'Console transfer',
@@ -220,7 +255,7 @@ export default function App() {
   const handleChaosChange = async (next: ChaosState) => {
     setChaos(next);
     const res = await updateChaos(next);
-    setMode(res.mode);
+    setMode(getApiMode());
     setChaos(res.data);
   };
 
@@ -229,14 +264,14 @@ export default function App() {
     setReplayNote(null);
     try {
       const res = await replayDlq();
-      setMode(res.mode);
+      setMode(getApiMode());
       if (chaos.simulateKafkaOutage && res.data.replayedCount === 0) {
         setReplayNote({
-          text: "Disable 'Simulate Kafka Outage' before replaying DLQ.",
+          text: t.replayWarnOutage,
           isWarn: true,
         });
       } else {
-        setReplayNote({ text: `Replayed ${res.data.replayedCount} message(s)` });
+        setReplayNote({ text: t.replaySuccess(res.data.replayedCount) });
       }
       await refreshAll();
     } finally {
@@ -244,18 +279,33 @@ export default function App() {
     }
   };
 
-  const buildCurrentPayload = (key: string, amountMinor?: number): PostTransferRequest => {
-    const fallbackSrc = accounts.find((a) => a.code === 'TREASURY-USD')?.id ?? accounts[0]?.id ?? '';
-    const fallbackDst = accounts.find((a) => a.code === 'SETTLEMENT-USD')?.id ?? accounts[1]?.id ?? '';
-    const activeSrcId = sourceId || fallbackSrc;
-    const activeDstId = destId || fallbackDst;
-    const activeSrc = accounts.find((a) => a.id === activeSrcId);
-    const parsedMajor = Number.parseFloat(amountInput);
-    const minor = amountMinor ?? (Number.isFinite(parsedMajor) && parsedMajor > 0 ? Math.round(parsedMajor * 100) : 250_00);
+  const resolveScenarioAccounts = (): { srcId: string; dstId: string } => {
+    const validSrc = transferableAccounts.some((a) => a.id === sourceId);
+    const validDst = transferableAccounts.some((a) => a.id === destId);
+    if (validSrc && validDst && sourceId !== destId) {
+      return { srcId: sourceId, dstId: destId };
+    }
+    const fallbackSrc =
+      transferableAccounts.find((a) => a.code === 'TREASURY-USD')?.id ??
+      transferableAccounts[0]?.id ??
+      '';
+    const fallbackDst =
+      transferableAccounts.find((a) => a.code === 'SETTLEMENT-USD' && a.id !== fallbackSrc)?.id ??
+      transferableAccounts.find((a) => a.id !== fallbackSrc)?.id ??
+      '';
+    if (fallbackSrc) setSourceId(fallbackSrc);
+    if (fallbackDst) setDestId(fallbackDst);
+    return { srcId: fallbackSrc, dstId: fallbackDst };
+  };
+
+  const buildScenarioPayload = (key: string, amountMinor?: number): PostTransferRequest => {
+    const { srcId, dstId } = resolveScenarioAccounts();
+    const activeSrc = transferableAccounts.find((a) => a.id === srcId);
+    const minor = amountMinor ?? (parsedAmountMinor !== null ? parsedAmountMinor : 25000);
     return {
       idempotencyKey: key,
-      sourceAccountId: activeSrcId,
-      destinationAccountId: activeDstId,
+      sourceAccountId: srcId,
+      destinationAccountId: dstId,
       amountMinorUnits: minor,
       currency: activeSrc?.currency ?? 'USD',
       referenceId: referenceId.trim() || 'INV-1001',
@@ -263,14 +313,27 @@ export default function App() {
     };
   };
 
+  const syncFormToPayload = (payload: PostTransferRequest) => {
+    setSourceId(payload.sourceAccountId);
+    setDestId(payload.destinationAccountId);
+    setReferenceId(payload.referenceId ?? 'INV-1001');
+    setAmountInput(formatMinorPlain(payload.amountMinorUnits));
+    setIdempotencyKey(payload.idempotencyKey);
+  };
+
   const handleScenarioPost = async () => {
     setScenarioRunning(true);
     try {
       const key = newIdempotencyKey();
-      setIdempotencyKey(key);
-      setScenarioNote('Posting fresh transfer with new Idempotency-Key...');
-      const res = await executeTransfer(buildCurrentPayload(key));
-      setScenarioNote(`1. Posted transfer: HTTP ${res.httpStatus} (${res.data.status}).`);
+      const payload = buildScenarioPayload(key);
+      syncFormToPayload(payload);
+      setScenarioNote(t.scenario1Running);
+      const res = await executeTransfer(payload);
+      if (res.data.status === 'Completed') {
+        setScenarioNote(t.scenario1Success(res.httpStatus, res.data.status));
+      } else {
+        setScenarioNote(t.scenario1Failed(res.httpStatus, res.data.status));
+      }
     } finally {
       setScenarioRunning(false);
     }
@@ -282,15 +345,20 @@ export default function App() {
       let basePayload = lastTransferPayload;
       if (!basePayload) {
         const key = newIdempotencyKey();
-        setIdempotencyKey(key);
-        setScenarioNote('Posting initial transfer before replaying...');
-        basePayload = buildCurrentPayload(key);
-        await executeTransfer(basePayload);
+        basePayload = buildScenarioPayload(key);
+        syncFormToPayload(basePayload);
+        setScenarioNote(t.scenarioBaseRunning);
+        const baseRes = await executeTransfer(basePayload);
+        if (baseRes.data.status !== 'Completed') {
+          setScenarioNote(t.scenarioBaseAborted(baseRes.httpStatus, baseRes.data.status));
+          return;
+        }
+      } else {
+        syncFormToPayload(basePayload);
       }
-      setIdempotencyKey(basePayload.idempotencyKey);
-      setScenarioNote('Replaying transfer with identical Idempotency-Key...');
+      setScenarioNote(t.scenario2Running);
       const res = await executeTransfer(basePayload);
-      setScenarioNote(`2. Replayed same key: HTTP ${res.httpStatus} (${res.data.status}).`);
+      setScenarioNote(t.scenario2Done(res.httpStatus, res.data.status));
     } finally {
       setScenarioRunning(false);
     }
@@ -302,17 +370,23 @@ export default function App() {
       let basePayload = lastTransferPayload;
       if (!basePayload) {
         const key = newIdempotencyKey();
-        setIdempotencyKey(key);
-        setScenarioNote('Posting initial transfer before mutating amount...');
-        basePayload = buildCurrentPayload(key);
-        await executeTransfer(basePayload);
+        basePayload = buildScenarioPayload(key);
+        syncFormToPayload(basePayload);
+        setScenarioNote(t.scenarioBaseRunning);
+        const baseRes = await executeTransfer(basePayload);
+        if (baseRes.data.status !== 'Completed') {
+          setScenarioNote(t.scenarioBaseAborted(baseRes.httpStatus, baseRes.data.status));
+          return;
+        }
+      } else {
+        syncFormToPayload(basePayload);
       }
       const mutatedMinor = basePayload.amountMinorUnits + 100;
       setIdempotencyKey(basePayload.idempotencyKey);
-      setAmountInput((mutatedMinor / 100).toFixed(2));
-      setScenarioNote('Reusing Idempotency-Key with mutated amount (+1.00)...');
+      setAmountInput(formatMinorPlain(mutatedMinor));
+      setScenarioNote(t.scenario3Running);
       const res = await executeTransfer({ ...basePayload, amountMinorUnits: mutatedMinor });
-      setScenarioNote(`3. Mutated amount: HTTP ${res.httpStatus} (${res.data.status}).`);
+      setScenarioNote(t.scenario3Done(res.httpStatus, res.data.status));
     } finally {
       setScenarioRunning(false);
     }
@@ -321,29 +395,61 @@ export default function App() {
   const handleScenarioOutageDlqReplay = async () => {
     setScenarioRunning(true);
     setReplayNote(null);
+    let outageEnabled = false;
+    let latestChaos = chaos;
     try {
-      setScenarioNote('Step 1/4: Enabling Simulate Kafka Outage...');
+      setScenarioNote(t.scenario4Step1);
       const enabledRes = await updateChaos({ ...chaos, simulateKafkaOutage: true });
-      setMode(enabledRes.mode);
+      outageEnabled = true;
+      latestChaos = enabledRes.data;
+      setMode(getApiMode());
       setChaos(enabledRes.data);
 
-      setScenarioNote('Step 2/4: Posting transfer (routes to Dead-Lettered)...');
+      setScenarioNote(t.scenario4Step2);
       const key = newIdempotencyKey();
-      setIdempotencyKey(key);
-      await executeTransfer(buildCurrentPayload(key));
+      const payload = buildScenarioPayload(key);
+      syncFormToPayload(payload);
+      const transferRes = await executeTransfer(payload);
+      if (transferRes.data.status !== 'Completed') {
+        setScenarioNote(t.scenario4Aborted(transferRes.httpStatus, transferRes.data.status));
+        return;
+      }
 
-      setScenarioNote('Step 3/4: Disabling Simulate Kafka Outage...');
-      const disabledRes = await updateChaos({ ...enabledRes.data, simulateKafkaOutage: false });
-      setMode(disabledRes.mode);
+      setScenarioNote(t.scenario4Step3);
+      const disabledRes = await updateChaos({ ...latestChaos, simulateKafkaOutage: false });
+      outageEnabled = false;
+      latestChaos = disabledRes.data;
+      setMode(getApiMode());
       setChaos(disabledRes.data);
 
-      setScenarioNote('Step 4/4: Replaying Dead-Letter Queue...');
+      setScenarioNote(t.scenario4Step4);
+      if (getApiMode() === 'live') {
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          const outRes = await fetchOutbox();
+          setMode(getApiMode());
+          setOutboxSummary(outRes.data.summary);
+          if (outRes.data.summary.deadLettered > 0) break;
+          await sleep(200);
+        }
+      }
+
       const dlqRes = await replayDlq();
-      setMode(dlqRes.mode);
-      setReplayNote({ text: `Replayed ${dlqRes.data.replayedCount} message(s)` });
+      setMode(getApiMode());
+      setReplayNote({ text: t.replaySuccess(dlqRes.data.replayedCount) });
       await refreshAll();
-      setScenarioNote(`4. Outage -> DLQ -> Replay complete: replayed ${dlqRes.data.replayedCount} message(s).`);
+      setScenarioNote(t.scenario4Done(dlqRes.data.replayedCount));
+    } catch {
+      setScenarioNote(t.scenario4Error);
     } finally {
+      if (outageEnabled) {
+        try {
+          const restored = await updateChaos({ ...latestChaos, simulateKafkaOutage: false });
+          setMode(getApiMode());
+          setChaos(restored.data);
+        } catch {
+          // Best-effort restore
+        }
+      }
       setScenarioRunning(false);
     }
   };
@@ -352,9 +458,8 @@ export default function App() {
     if (lastUsedKey) {
       setIdempotencyKey(lastUsedKey);
     }
-    const current = Number.parseFloat(amountInput);
-    const next = Number.isFinite(current) ? (current + 1.0).toFixed(2) : '251.00';
-    setAmountInput(next);
+    const nextMinor = parsedAmountMinor !== null ? parsedAmountMinor + 100 : 25100;
+    setAmountInput(formatMinorPlain(nextMinor));
   };
 
   const statusTone = useMemo(() => {
@@ -374,23 +479,26 @@ export default function App() {
             <span>LedgerStream</span>
           </div>
           {mode === 'live' ? (
-            <span className="pill pill-ok mono">LIVE API</span>
+            <span className="pill pill-ok mono">{t.liveApi}</span>
           ) : (
             <>
-              <span className="pill pill-warn mono">API OFFLINE - LOCAL SIMULATOR</span>
+              <span className="pill pill-warn mono">{t.offlineSimulator}</span>
               <button type="button" className="btn btn-sm" onClick={handleRetryLive}>
                 <RefreshCw size={12} />
-                Retry API
+                {t.retryApi}
               </button>
             </>
           )}
         </div>
 
-        <div className="topbar-right">
+        <div className="topbar-right topbar-actions">
           {reconcileReport && (
             <span
               className={`pill mono ${reconcileReport.isBalanced ? 'pill-ok' : 'pill-danger'}`}
-              title={`Checked ${reconcileReport.accountsChecked} accounts, ${reconcileReport.journalEntriesChecked} journals`}
+              title={t.reconcileTitle(
+                reconcileReport.accountsChecked,
+                reconcileReport.journalEntriesChecked
+              )}
             >
               {reconcileReport.isBalanced ? (
                 <CheckCircle2 size={13} />
@@ -398,8 +506,8 @@ export default function App() {
                 <AlertTriangle size={13} />
               )}
               {reconcileReport.isBalanced
-                ? `Balanced (${(reconcileReport.netLedgerDriftMinorUnits / 100).toFixed(2)} drift)`
-                : `Net Drift: ${(reconcileReport.netLedgerDriftMinorUnits / 100).toFixed(2)}`}
+                ? t.balanced((reconcileReport.netLedgerDriftMinorUnits / 100).toFixed(2))
+                : t.netDrift((reconcileReport.netLedgerDriftMinorUnits / 100).toFixed(2))}
             </span>
           )}
 
@@ -410,34 +518,47 @@ export default function App() {
             disabled={reconciling}
           >
             <ShieldCheck size={14} />
-            {reconciling ? 'Reconciling...' : 'Reconcile Now'}
+            {reconciling ? t.reconciling : t.reconcileNow}
+          </button>
+
+          <button
+            type="button"
+            className="btn mono"
+            onClick={() => setLang((l) => (l === 'en' ? 'tr' : 'en'))}
+            aria-label={t.langToggleAria}
+          >
+            <span style={{ opacity: lang === 'en' ? 1 : 0.45, fontWeight: lang === 'en' ? 700 : 500 }}>
+              EN
+            </span>
+            <span style={{ opacity: 0.4 }}>/</span>
+            <span style={{ opacity: lang === 'tr' ? 1 : 0.45, fontWeight: lang === 'tr' ? 700 : 500 }}>
+              TR
+            </span>
           </button>
 
           <button
             type="button"
             className="btn"
-            onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-            aria-label="Toggle theme"
+            onClick={() => setTheme((th) => (th === 'light' ? 'dark' : 'light'))}
+            aria-label={t.toggleThemeAria}
           >
             {theme === 'light' ? <Moon size={14} /> : <Sun size={14} />}
-            <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+            <span>{theme === 'light' ? t.themeDark : t.themeLight}</span>
           </button>
         </div>
       </header>
 
-      <p className="context-strip">
-        Double-entry ledger with idempotent transfers, transactional outbox, and chaos/DLQ recovery.
-      </p>
+      <p className="context-strip">{t.contextStrip}</p>
 
       <div className="scenarios-bar">
-        <span className="scenarios-label">Quick Scenarios</span>
+        <span className="scenarios-label">{t.quickScenarios}</span>
         <button
           type="button"
           className="btn btn-sm"
           disabled={scenarioRunning || submitting || replaying}
           onClick={() => void handleScenarioPost()}
         >
-          1. Post Transfer (201)
+          {t.scenario1Btn}
         </button>
         <button
           type="button"
@@ -445,7 +566,7 @@ export default function App() {
           disabled={scenarioRunning || submitting || replaying}
           onClick={() => void handleScenarioReplay()}
         >
-          2. Replay Same Key (200)
+          {t.scenario2Btn}
         </button>
         <button
           type="button"
@@ -453,7 +574,7 @@ export default function App() {
           disabled={scenarioRunning || submitting || replaying}
           onClick={() => void handleScenarioMutate()}
         >
-          3. Mutate Amount (409)
+          {t.scenario3Btn}
         </button>
         <button
           type="button"
@@ -461,7 +582,7 @@ export default function App() {
           disabled={scenarioRunning || submitting || replaying}
           onClick={() => void handleScenarioOutageDlqReplay()}
         >
-          4. Outage -&gt; DLQ -&gt; Replay
+          {t.scenario4Btn}
         </button>
         {scenarioNote && <span className="scenarios-note mono">{scenarioNote}</span>}
       </div>
@@ -470,21 +591,21 @@ export default function App() {
         {/* Accounts & Balances */}
         <section className="panel col-7">
           <div className="panel-header">
-            <h2 className="panel-title">Accounts &amp; Balances</h2>
+            <h2 className="panel-title">{t.accountsBalances}</h2>
             <button type="button" className="btn btn-sm" onClick={refreshAll}>
               <RefreshCw size={12} />
-              Refresh
+              {t.refresh}
             </button>
           </div>
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Code</th>
-                  <th>Name</th>
-                  <th>Currency</th>
-                  <th className="num-col">Balance</th>
-                  <th className="num-col">Version</th>
+                  <th>{t.colCode}</th>
+                  <th>{t.colName}</th>
+                  <th>{t.colCurrency}</th>
+                  <th className="num-col">{t.colBalance}</th>
+                  <th className="num-col">{t.colVersion}</th>
                 </tr>
               </thead>
               <tbody>
@@ -505,7 +626,7 @@ export default function App() {
                 {accounts.length === 0 && (
                   <tr>
                     <td colSpan={5} className="muted">
-                      No accounts loaded.
+                      {t.noAccounts}
                     </td>
                   </tr>
                 )}
@@ -517,7 +638,7 @@ export default function App() {
         {/* Post Transfer */}
         <section className="panel col-5">
           <div className="panel-header">
-            <h2 className="panel-title">Post Transfer</h2>
+            <h2 className="panel-title">{t.postTransfer}</h2>
             <span className="mono muted" style={{ fontSize: 11 }}>
               POST /api/transfers
             </span>
@@ -525,52 +646,64 @@ export default function App() {
           <div className="panel-body">
             <form className="form-grid" onSubmit={handleSubmitTransfer}>
               <div className="field">
-                <label htmlFor="src-account">Source Account</label>
-                <select
+                <label id="src-account-label" htmlFor="src-account">
+                  {t.sourceAccount}
+                </label>
+                <AccountSelect
                   id="src-account"
-                  className="select"
+                  labelId="src-account-label"
+                  accounts={accounts}
                   value={sourceId}
-                  onChange={(e) => setSourceId(e.target.value)}
-                >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.code} ({formatMinorUnits(a.balanceMinorUnits, a.currency)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="field">
-                <label htmlFor="dst-account">Destination Account</label>
-                <select
-                  id="dst-account"
-                  className="select"
-                  value={destId}
-                  onChange={(e) => setDestId(e.target.value)}
-                >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.code} ({formatMinorUnits(a.balanceMinorUnits, a.currency)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="field">
-                <label htmlFor="amount-input">Amount ({srcAccount?.currency ?? 'USD'})</label>
-                <input
-                  id="amount-input"
-                  className="input mono"
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  value={amountInput}
-                  onChange={(e) => setAmountInput(e.target.value)}
+                  onChange={setSourceId}
+                  placeholder={t.selectAccountPlaceholder}
+                  emptyText={t.noTransferableAccounts}
+                  invalid={isSameAccount}
                 />
               </div>
 
               <div className="field">
-                <label htmlFor="ref-input">Reference ID</label>
+                <label id="dst-account-label" htmlFor="dst-account">
+                  {t.destinationAccount}
+                </label>
+                <AccountSelect
+                  id="dst-account"
+                  labelId="dst-account-label"
+                  accounts={accounts}
+                  value={destId}
+                  onChange={setDestId}
+                  placeholder={t.selectAccountPlaceholder}
+                  emptyText={t.noTransferableAccounts}
+                  invalid={isSameAccount}
+                />
+              </div>
+
+              {isSameAccount && (
+                <div className="field field-full">
+                  <span className="field-error" role="alert">
+                    {t.errSameAccount}
+                  </span>
+                </div>
+              )}
+
+              <div className="field">
+                <label htmlFor="amount-input">{t.amountLabel(srcAccount?.currency ?? 'USD')}</label>
+                <input
+                  id="amount-input"
+                  className={`input mono${isAmountInvalid ? ' is-invalid' : ''}`}
+                  type="text"
+                  inputMode="decimal"
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                />
+                {isAmountInvalid && (
+                  <span className="field-error" role="alert">
+                    {t.errInvalidAmount}
+                  </span>
+                )}
+              </div>
+
+              <div className="field">
+                <label htmlFor="ref-input">{t.referenceId}</label>
                 <input
                   id="ref-input"
                   className="input mono"
@@ -581,7 +714,7 @@ export default function App() {
               </div>
 
               <div className="field field-full">
-                <label htmlFor="idem-key">Idempotency-Key</label>
+                <label htmlFor="idem-key">{t.idempotencyKey}</label>
                 <div className="key-row">
                   <input
                     id="idem-key"
@@ -595,7 +728,7 @@ export default function App() {
                     className="btn btn-sm"
                     onClick={() => setIdempotencyKey(newIdempotencyKey())}
                   >
-                    New Key
+                    {t.newKey}
                   </button>
                   <button
                     type="button"
@@ -603,24 +736,24 @@ export default function App() {
                     disabled={!lastUsedKey}
                     onClick={() => setIdempotencyKey(lastUsedKey)}
                   >
-                    Reuse Last Key
+                    {t.reuseLastKey}
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm"
                     disabled={!lastUsedKey}
                     onClick={handleMutateAmount}
-                    title="Reuse last Idempotency-Key with a mutated amount to trigger 409 Payload Mismatch"
+                    title={t.mutateAmountTitle}
                   >
-                    Mutate Amount
+                    {t.mutateAmount}
                   </button>
                 </div>
               </div>
 
               <div className="field field-full">
-                <button type="submit" className="btn btn-primary" disabled={submitting || scenarioRunning}>
+                <button type="submit" className="btn btn-primary" disabled={!canSubmit}>
                   <Send size={14} />
-                  {submitting ? 'Posting...' : 'Post Transfer'}
+                  {submitting ? t.submittingTransfer : t.submitTransfer}
                 </button>
               </div>
             </form>
@@ -633,9 +766,11 @@ export default function App() {
                   </strong>
                   <span className="mono">{transferMeta.latencyMs} ms</span>
                 </div>
-                <div className="muted">{getStatusSubtitle(transferMeta.result.status)}</div>
+                <div className="muted">{t.statusSubtitles[transferMeta.result.status]}</div>
                 {transferMeta.result.journalEntryId && (
-                  <div className="mono">Journal: {transferMeta.result.journalEntryId}</div>
+                  <div className="mono">
+                    {t.journalPrefix}: {transferMeta.result.journalEntryId}
+                  </div>
                 )}
                 {transferMeta.result.errorMessage && (
                   <div>{transferMeta.result.errorMessage}</div>
@@ -648,7 +783,7 @@ export default function App() {
         {/* Chaos & Outbox Controls */}
         <section className="panel col-5">
           <div className="panel-header">
-            <h2 className="panel-title">Chaos &amp; Outbox Controls</h2>
+            <h2 className="panel-title">{t.chaosOutboxControls}</h2>
             <button
               type="button"
               className="btn btn-sm"
@@ -656,21 +791,21 @@ export default function App() {
               disabled={replaying || outboxSummary.deadLettered === 0}
             >
               <RotateCcw size={12} />
-              {replaying ? 'Replaying...' : 'Replay DLQ'}
+              {replaying ? t.replaying : t.replayDlq}
             </button>
           </div>
           <div className="panel-body">
             <div className="outbox-stats">
               <div className="stat-card">
-                <div className="stat-label">Pending</div>
+                <div className="stat-label">{t.outboxPending}</div>
                 <div className="stat-val mono">{outboxSummary.pending}</div>
               </div>
               <div className="stat-card">
-                <div className="stat-label">Published</div>
+                <div className="stat-label">{t.outboxPublished}</div>
                 <div className="stat-val mono">{outboxSummary.published}</div>
               </div>
               <div className="stat-card">
-                <div className="stat-label">Dead-Lettered</div>
+                <div className="stat-label">{t.outboxDeadLettered}</div>
                 <div
                   className="stat-val mono"
                   style={{ color: outboxSummary.deadLettered > 0 ? 'var(--danger)' : undefined }}
@@ -692,8 +827,8 @@ export default function App() {
             <div className="chaos-list">
               <label className="chaos-row" style={{ cursor: 'pointer' }}>
                 <div>
-                  <div className="chaos-label">Simulate Kafka Outage</div>
-                  <div className="chaos-sub">Fails outbox publish; routes to Dead-Lettered</div>
+                  <div className="chaos-label">{t.simulateKafkaOutage}</div>
+                  <div className="chaos-sub">{t.simulateKafkaOutageSub}</div>
                 </div>
                 <input
                   type="checkbox"
@@ -706,8 +841,8 @@ export default function App() {
 
               <label className="chaos-row" style={{ cursor: 'pointer' }}>
                 <div>
-                  <div className="chaos-label">Simulate DB Transient Failure</div>
-                  <div className="chaos-sub">Throws transient error on transfer commit</div>
+                  <div className="chaos-label">{t.simulateDbFailure}</div>
+                  <div className="chaos-sub">{t.simulateDbFailureSub}</div>
                 </div>
                 <input
                   type="checkbox"
@@ -723,8 +858,8 @@ export default function App() {
 
               <div className="chaos-row">
                 <div>
-                  <div className="chaos-label">Inject Latency (ms)</div>
-                  <div className="chaos-sub">Artificial delay before transaction</div>
+                  <div className="chaos-label">{t.injectLatency}</div>
+                  <div className="chaos-sub">{t.injectLatencySub}</div>
                 </div>
                 <input
                   type="number"
@@ -749,19 +884,19 @@ export default function App() {
         {/* Recent Journal Entries */}
         <section className="panel col-7">
           <div className="panel-header">
-            <h2 className="panel-title">Recent Journal Entries</h2>
+            <h2 className="panel-title">{t.recentJournals}</h2>
             <span className="mono muted" style={{ fontSize: 11 }}>
-              {journals.length} shown
+              {t.journalsShown(journals.length)}
             </span>
           </div>
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Timestamp</th>
-                  <th>Reference</th>
-                  <th>Idempotency Key</th>
-                  <th>Lines</th>
+                  <th>{t.colTimestamp}</th>
+                  <th>{t.colReference}</th>
+                  <th>{t.colIdempotencyKey}</th>
+                  <th>{t.colLines}</th>
                 </tr>
               </thead>
               <tbody>
@@ -773,7 +908,12 @@ export default function App() {
                     <td className="mono">{j.referenceId}</td>
                     <td
                       className="mono"
-                      style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      style={{
+                        maxWidth: 180,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
                       title={j.idempotencyKey}
                     >
                       {j.idempotencyKey}
@@ -785,7 +925,9 @@ export default function App() {
                             <span className={line.direction === 'Debit' ? 'dir-dr' : 'dir-cr'}>
                               {line.direction === 'Debit' ? 'DR' : 'CR'}
                             </span>
-                            <span>{accountCodeMap.get(line.accountId) ?? line.accountId.slice(0, 8)}</span>
+                            <span>
+                              {accountCodeMap.get(line.accountId) ?? line.accountId.slice(0, 8)}
+                            </span>
                             <span>{(line.amountMinorUnits / 100).toFixed(2)}</span>
                           </span>
                         ))}
@@ -796,7 +938,7 @@ export default function App() {
                 {journals.length === 0 && (
                   <tr>
                     <td colSpan={4} className="muted">
-                      No journal entries yet.
+                      {t.noJournals}
                     </td>
                   </tr>
                 )}

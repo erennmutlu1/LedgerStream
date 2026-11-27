@@ -239,7 +239,7 @@ body {
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 6px;
-  overflow: hidden;
+  overflow: visible;
   min-width: 0;
 }
 
@@ -251,6 +251,8 @@ body {
   padding: 11px 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-subtle);
+  border-top-left-radius: 5px;
+  border-top-right-radius: 5px;
 }
 
 .panel-title {
@@ -358,6 +360,177 @@ tr:last-child td {
 .select:focus {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
+}
+
+.input.is-invalid {
+  border-color: var(--danger);
+}
+
+.field-error {
+  font-size: 12px;
+  color: var(--danger);
+  line-height: 1.35;
+}
+
+/* Custom Account Select */
+.acct-select {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.acct-select-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--text-ink);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.acct-select-trigger:hover {
+  background: var(--bg-subtle);
+}
+
+.acct-select-trigger:focus-visible,
+.acct-select-trigger.is-open {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.acct-select-trigger.is-invalid {
+  border-color: var(--danger);
+}
+
+.acct-select-value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.acct-select-code {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acct-select-bal {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.acct-select-placeholder {
+  color: var(--text-muted);
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acct-select-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 0.14s ease;
+}
+
+.acct-select-chevron.is-rotated {
+  transform: rotate(180deg);
+}
+
+.acct-select-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.12), 0 4px 10px -2px rgba(0, 0, 0, 0.06);
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+[data-theme='dark'] .acct-select-menu {
+  box-shadow: 0 12px 28px -4px rgba(0, 0, 0, 0.55);
+}
+
+.acct-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 0.1s ease;
+}
+
+.acct-select-option:hover,
+.acct-select-option.is-active {
+  background: var(--bg-subtle);
+}
+
+.acct-select-option.is-selected {
+  background: var(--accent-soft);
+}
+
+.acct-select-option.is-selected .acct-opt-code {
+  color: var(--accent);
+}
+
+.acct-opt-left {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.acct-opt-code {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-ink);
+}
+
+.acct-opt-name {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acct-opt-bal {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-ink);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.acct-select-empty {
+  padding: 10px 12px;
+  font-size: 12.5px;
 }
 
 .key-row {
