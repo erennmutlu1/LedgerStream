@@ -72,7 +72,41 @@ body {
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 6px;
+  margin-bottom: 8px;
+}
+
+.context-strip {
+  margin: 0 0 10px 0;
+  padding: 0 4px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.scenarios-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
   margin-bottom: 16px;
+}
+
+.scenarios-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-right: 4px;
+}
+
+.scenarios-note {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .topbar-left {
@@ -314,6 +348,12 @@ tr:last-child td {
   min-width: 0;
 }
 
+.select {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
 .input:focus,
 .select:focus {
   outline: 2px solid var(--accent);
@@ -389,7 +429,16 @@ tr:last-child td {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  margin-top: 12px;
+  margin-bottom: 12px;
+}
+
+.replay-note {
+  font-size: 12px;
+  margin-top: 8px;
+}
+
+.replay-note-warn {
+  color: var(--warn);
 }
 
 .stat-card {

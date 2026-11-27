@@ -26,8 +26,10 @@ import type {
   ChaosState,
   JournalEntry,
   OutboxSummary,
+  PostTransferRequest,
   ReconciliationReport,
   TransferResult,
+  TransferStatus,
 } from './types';
 
 function newIdempotencyKey(): string {
@@ -36,8 +38,34 @@ function newIdempotencyKey(): string {
 }
 
 function formatMinorUnits(minor: number, currency = 'USD'): string {
-  const major = (minor / 100).toFixed(2);
+  const major = (minor / 100).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
   return `${major} ${currency}`;
+}
+
+function getStatusSubtitle(status: TransferStatus): string {
+  switch (status) {
+    case 'Completed':
+      return 'New balanced journal entry committed.';
+    case 'DuplicateReplayed':
+      return 'Cached response returned; balances unchanged.';
+    case 'IdempotencyKeyPayloadMismatch':
+      return 'Payload mismatch; original transfer preserved.';
+    case 'ServerError':
+      return 'Transient server error; no ledger changes committed.';
+    case 'InsufficientFunds':
+      return 'Source account balance too low; transfer rejected.';
+    case 'InvalidRequest':
+      return 'Request validation failed; no changes committed.';
+    case 'CurrencyMismatch':
+      return 'Account currency mismatch; transfer rejected.';
+    case 'AccountNotFound':
+      return 'Source or destination account not found.';
+    case 'Conflict':
+      return 'Concurrency or state conflict; retry with fresh state.';
+  }
 }
 
 function formatUtc(iso: string): string {
@@ -76,6 +104,7 @@ export default function App() {
   const [amountInput, setAmountInput] = useState('250.00');
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => newIdempotencyKey());
   const [lastUsedKey, setLastUsedKey] = useState<string>('');
+  const [lastTransferPayload, setLastTransferPayload] = useState<PostTransferRequest | null>(null);
   const [referenceId, setReferenceId] = useState('INV-1001');
   const [submitting, setSubmitting] = useState(false);
   const [transferMeta, setTransferMeta] = useState<{
@@ -85,7 +114,9 @@ export default function App() {
   } | null>(null);
 
   const [replaying, setReplaying] = useState(false);
-  const [replayNote, setReplayNote] = useState<string | null>(null);
+  const [replayNote, setReplayNote] = useState<{ text: string; isWarn?: boolean } | null>(null);
+  const [scenarioRunning, setScenarioRunning] = useState(false);
+  const [scenarioNote, setScenarioNote] = useState<string | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -145,24 +176,12 @@ export default function App() {
     }
   };
 
-  const handleSubmitTransfer = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsedMajor = Number.parseFloat(amountInput);
-    const amountMinorUnits = Number.isFinite(parsedMajor) ? Math.round(parsedMajor * 100) : 0;
-    const srcAccount = accounts.find((a) => a.id === sourceId);
+  const srcAccount = useMemo(() => accounts.find((a) => a.id === sourceId), [accounts, sourceId]);
 
+  const executeTransfer = async (req: PostTransferRequest) => {
     setSubmitting(true);
     try {
-      const res = await postTransfer({
-        idempotencyKey: idempotencyKey.trim(),
-        sourceAccountId: sourceId,
-        destinationAccountId: destId,
-        amountMinorUnits,
-        currency: srcAccount?.currency ?? 'USD',
-        referenceId: referenceId.trim() || undefined,
-        description: 'Console transfer',
-      });
-
+      const res = await postTransfer(req);
       setMode(res.mode);
       setTransferMeta({
         result: res.data,
@@ -171,13 +190,31 @@ export default function App() {
       });
 
       if (res.data.status === 'Completed' || res.data.status === 'DuplicateReplayed') {
-        setLastUsedKey(idempotencyKey.trim());
+        setLastUsedKey(req.idempotencyKey);
+        setLastTransferPayload(req);
       }
 
       await refreshAll();
+      return res;
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmitTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedMajor = Number.parseFloat(amountInput);
+    const amountMinorUnits = Number.isFinite(parsedMajor) ? Math.round(parsedMajor * 100) : 0;
+
+    await executeTransfer({
+      idempotencyKey: idempotencyKey.trim(),
+      sourceAccountId: sourceId,
+      destinationAccountId: destId,
+      amountMinorUnits,
+      currency: srcAccount?.currency ?? 'USD',
+      referenceId: referenceId.trim() || undefined,
+      description: 'Console transfer',
+    });
   };
 
   const handleChaosChange = async (next: ChaosState) => {
@@ -193,10 +230,121 @@ export default function App() {
     try {
       const res = await replayDlq();
       setMode(res.mode);
-      setReplayNote(`Replayed ${res.data.replayedCount} message(s)`);
+      if (chaos.simulateKafkaOutage && res.data.replayedCount === 0) {
+        setReplayNote({
+          text: "Disable 'Simulate Kafka Outage' before replaying DLQ.",
+          isWarn: true,
+        });
+      } else {
+        setReplayNote({ text: `Replayed ${res.data.replayedCount} message(s)` });
+      }
       await refreshAll();
     } finally {
       setReplaying(false);
+    }
+  };
+
+  const buildCurrentPayload = (key: string, amountMinor?: number): PostTransferRequest => {
+    const fallbackSrc = accounts.find((a) => a.code === 'TREASURY-USD')?.id ?? accounts[0]?.id ?? '';
+    const fallbackDst = accounts.find((a) => a.code === 'SETTLEMENT-USD')?.id ?? accounts[1]?.id ?? '';
+    const activeSrcId = sourceId || fallbackSrc;
+    const activeDstId = destId || fallbackDst;
+    const activeSrc = accounts.find((a) => a.id === activeSrcId);
+    const parsedMajor = Number.parseFloat(amountInput);
+    const minor = amountMinor ?? (Number.isFinite(parsedMajor) && parsedMajor > 0 ? Math.round(parsedMajor * 100) : 250_00);
+    return {
+      idempotencyKey: key,
+      sourceAccountId: activeSrcId,
+      destinationAccountId: activeDstId,
+      amountMinorUnits: minor,
+      currency: activeSrc?.currency ?? 'USD',
+      referenceId: referenceId.trim() || 'INV-1001',
+      description: 'Console transfer',
+    };
+  };
+
+  const handleScenarioPost = async () => {
+    setScenarioRunning(true);
+    try {
+      const key = newIdempotencyKey();
+      setIdempotencyKey(key);
+      setScenarioNote('Posting fresh transfer with new Idempotency-Key...');
+      const res = await executeTransfer(buildCurrentPayload(key));
+      setScenarioNote(`1. Posted transfer: HTTP ${res.httpStatus} (${res.data.status}).`);
+    } finally {
+      setScenarioRunning(false);
+    }
+  };
+
+  const handleScenarioReplay = async () => {
+    setScenarioRunning(true);
+    try {
+      let basePayload = lastTransferPayload;
+      if (!basePayload) {
+        const key = newIdempotencyKey();
+        setIdempotencyKey(key);
+        setScenarioNote('Posting initial transfer before replaying...');
+        basePayload = buildCurrentPayload(key);
+        await executeTransfer(basePayload);
+      }
+      setIdempotencyKey(basePayload.idempotencyKey);
+      setScenarioNote('Replaying transfer with identical Idempotency-Key...');
+      const res = await executeTransfer(basePayload);
+      setScenarioNote(`2. Replayed same key: HTTP ${res.httpStatus} (${res.data.status}).`);
+    } finally {
+      setScenarioRunning(false);
+    }
+  };
+
+  const handleScenarioMutate = async () => {
+    setScenarioRunning(true);
+    try {
+      let basePayload = lastTransferPayload;
+      if (!basePayload) {
+        const key = newIdempotencyKey();
+        setIdempotencyKey(key);
+        setScenarioNote('Posting initial transfer before mutating amount...');
+        basePayload = buildCurrentPayload(key);
+        await executeTransfer(basePayload);
+      }
+      const mutatedMinor = basePayload.amountMinorUnits + 100;
+      setIdempotencyKey(basePayload.idempotencyKey);
+      setAmountInput((mutatedMinor / 100).toFixed(2));
+      setScenarioNote('Reusing Idempotency-Key with mutated amount (+1.00)...');
+      const res = await executeTransfer({ ...basePayload, amountMinorUnits: mutatedMinor });
+      setScenarioNote(`3. Mutated amount: HTTP ${res.httpStatus} (${res.data.status}).`);
+    } finally {
+      setScenarioRunning(false);
+    }
+  };
+
+  const handleScenarioOutageDlqReplay = async () => {
+    setScenarioRunning(true);
+    setReplayNote(null);
+    try {
+      setScenarioNote('Step 1/4: Enabling Simulate Kafka Outage...');
+      const enabledRes = await updateChaos({ ...chaos, simulateKafkaOutage: true });
+      setMode(enabledRes.mode);
+      setChaos(enabledRes.data);
+
+      setScenarioNote('Step 2/4: Posting transfer (routes to Dead-Lettered)...');
+      const key = newIdempotencyKey();
+      setIdempotencyKey(key);
+      await executeTransfer(buildCurrentPayload(key));
+
+      setScenarioNote('Step 3/4: Disabling Simulate Kafka Outage...');
+      const disabledRes = await updateChaos({ ...enabledRes.data, simulateKafkaOutage: false });
+      setMode(disabledRes.mode);
+      setChaos(disabledRes.data);
+
+      setScenarioNote('Step 4/4: Replaying Dead-Letter Queue...');
+      const dlqRes = await replayDlq();
+      setMode(dlqRes.mode);
+      setReplayNote({ text: `Replayed ${dlqRes.data.replayedCount} message(s)` });
+      await refreshAll();
+      setScenarioNote(`4. Outage -> DLQ -> Replay complete: replayed ${dlqRes.data.replayedCount} message(s).`);
+    } finally {
+      setScenarioRunning(false);
     }
   };
 
@@ -249,7 +397,9 @@ export default function App() {
               ) : (
                 <AlertTriangle size={13} />
               )}
-              Net Drift: {(reconcileReport.netLedgerDriftMinorUnits / 100).toFixed(2)}
+              {reconcileReport.isBalanced
+                ? `Balanced (${(reconcileReport.netLedgerDriftMinorUnits / 100).toFixed(2)} drift)`
+                : `Net Drift: ${(reconcileReport.netLedgerDriftMinorUnits / 100).toFixed(2)}`}
             </span>
           )}
 
@@ -274,6 +424,47 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      <p className="context-strip">
+        Double-entry ledger with idempotent transfers, transactional outbox, and chaos/DLQ recovery.
+      </p>
+
+      <div className="scenarios-bar">
+        <span className="scenarios-label">Quick Scenarios</span>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={scenarioRunning || submitting || replaying}
+          onClick={() => void handleScenarioPost()}
+        >
+          1. Post Transfer (201)
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={scenarioRunning || submitting || replaying}
+          onClick={() => void handleScenarioReplay()}
+        >
+          2. Replay Same Key (200)
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={scenarioRunning || submitting || replaying}
+          onClick={() => void handleScenarioMutate()}
+        >
+          3. Mutate Amount (409)
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={scenarioRunning || submitting || replaying}
+          onClick={() => void handleScenarioOutageDlqReplay()}
+        >
+          4. Outage -&gt; DLQ -&gt; Replay
+        </button>
+        {scenarioNote && <span className="scenarios-note mono">{scenarioNote}</span>}
+      </div>
 
       <main className="grid-main">
         {/* Accounts & Balances */}
@@ -366,7 +557,7 @@ export default function App() {
               </div>
 
               <div className="field">
-                <label htmlFor="amount-input">Amount (USD)</label>
+                <label htmlFor="amount-input">Amount ({srcAccount?.currency ?? 'USD'})</label>
                 <input
                   id="amount-input"
                   className="input mono"
@@ -427,9 +618,9 @@ export default function App() {
               </div>
 
               <div className="field field-full">
-                <button type="submit" className="btn btn-primary" disabled={submitting}>
+                <button type="submit" className="btn btn-primary" disabled={submitting || scenarioRunning}>
                   <Send size={14} />
-                  {submitting ? 'Posting...' : 'Execute Double-Entry Transfer'}
+                  {submitting ? 'Posting...' : 'Post Transfer'}
                 </button>
               </div>
             </form>
@@ -442,6 +633,7 @@ export default function App() {
                   </strong>
                   <span className="mono">{transferMeta.latencyMs} ms</span>
                 </div>
+                <div className="muted">{getStatusSubtitle(transferMeta.result.status)}</div>
                 {transferMeta.result.journalEntryId && (
                   <div className="mono">Journal: {transferMeta.result.journalEntryId}</div>
                 )}
@@ -468,6 +660,35 @@ export default function App() {
             </button>
           </div>
           <div className="panel-body">
+            <div className="outbox-stats">
+              <div className="stat-card">
+                <div className="stat-label">Pending</div>
+                <div className="stat-val mono">{outboxSummary.pending}</div>
+              </div>
+              <div className="stat-card">
+                <div className="stat-label">Published</div>
+                <div className="stat-val mono">{outboxSummary.published}</div>
+              </div>
+              <div className="stat-card">
+                <div className="stat-label">Dead-Lettered</div>
+                <div
+                  className="stat-val mono"
+                  style={{ color: outboxSummary.deadLettered > 0 ? 'var(--danger)' : undefined }}
+                >
+                  {outboxSummary.deadLettered}
+                </div>
+              </div>
+            </div>
+
+            {replayNote && (
+              <div
+                className={`mono replay-note ${replayNote.isWarn ? 'replay-note-warn' : 'muted'}`}
+                style={{ marginBottom: 12, marginTop: 0 }}
+              >
+                {replayNote.text}
+              </div>
+            )}
+
             <div className="chaos-list">
               <label className="chaos-row" style={{ cursor: 'pointer' }}>
                 <div>
@@ -522,32 +743,6 @@ export default function App() {
                 />
               </div>
             </div>
-
-            <div className="outbox-stats">
-              <div className="stat-card">
-                <div className="stat-label">Pending</div>
-                <div className="stat-val mono">{outboxSummary.pending}</div>
-              </div>
-              <div className="stat-card">
-                <div className="stat-label">Published</div>
-                <div className="stat-val mono">{outboxSummary.published}</div>
-              </div>
-              <div className="stat-card">
-                <div className="stat-label">Dead-Lettered</div>
-                <div
-                  className="stat-val mono"
-                  style={{ color: outboxSummary.deadLettered > 0 ? 'var(--danger)' : undefined }}
-                >
-                  {outboxSummary.deadLettered}
-                </div>
-              </div>
-            </div>
-
-            {replayNote && (
-              <div className="muted mono" style={{ fontSize: 12, marginTop: 8 }}>
-                {replayNote}
-              </div>
-            )}
           </div>
         </section>
 
@@ -576,7 +771,11 @@ export default function App() {
                       {formatUtc(j.createdAtUtc)}
                     </td>
                     <td className="mono">{j.referenceId}</td>
-                    <td className="mono" style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <td
+                      className="mono"
+                      style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      title={j.idempotencyKey}
+                    >
                       {j.idempotencyKey}
                     </td>
                     <td>

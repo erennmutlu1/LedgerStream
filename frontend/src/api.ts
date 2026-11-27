@@ -152,7 +152,7 @@ export async function postTransfer(req: PostTransferRequest): Promise<ApiCallMet
         return {
           httpStatus: res.status,
           data: {
-            status: 'Conflict',
+            status: 'ServerError',
             journalEntryId: null,
             sourceBalanceMinorUnits: null,
             destinationBalanceMinorUnits: null,

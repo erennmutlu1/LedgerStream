@@ -55,7 +55,9 @@ class LocalLedgerSimulator {
     const now = new Date().toISOString();
     const openingId = makeId();
     const treasuryId = makeId();
+    const escrowId = makeId();
     const settlementId = makeId();
+    const feesId = makeId();
     const openingJournalId = makeId();
 
     this.accounts = [
@@ -65,7 +67,18 @@ class LocalLedgerSimulator {
         name: 'Treasury Operating Account (USD)',
         currency: 'USD',
         kind: 'Asset',
-        balanceMinorUnits: 100_000_00,
+        balanceMinorUnits: 1_000_000_00,
+        allowNegativeBalance: false,
+        version: 1,
+        createdAtUtc: now,
+      },
+      {
+        id: escrowId,
+        code: 'ESCROW-USD',
+        name: 'Customer Escrow Account (USD)',
+        currency: 'USD',
+        kind: 'Asset',
+        balanceMinorUnits: 0,
         allowNegativeBalance: false,
         version: 1,
         createdAtUtc: now,
@@ -82,14 +95,25 @@ class LocalLedgerSimulator {
         createdAtUtc: now,
       },
       {
+        id: feesId,
+        code: 'FEES-USD',
+        name: 'Platform Fees Account (USD)',
+        currency: 'USD',
+        kind: 'Asset',
+        balanceMinorUnits: 0,
+        allowNegativeBalance: false,
+        version: 1,
+        createdAtUtc: now,
+      },
+      {
         id: openingId,
         code: 'SYSTEM:OPENING',
         name: 'System Opening Equity (USD)',
         currency: 'USD',
         kind: 'Equity',
-        balanceMinorUnits: -100_000_00,
+        balanceMinorUnits: -1_000_000_00,
         allowNegativeBalance: true,
-        version: 1,
+        version: 2,
         createdAtUtc: now,
       },
     ];
@@ -107,7 +131,7 @@ class LocalLedgerSimulator {
             journalEntryId: openingJournalId,
             accountId: openingId,
             direction: 'Credit',
-            amountMinorUnits: 100_000_00,
+            amountMinorUnits: 1_000_000_00,
             currency: 'USD',
             createdAtUtc: now,
           },
@@ -116,7 +140,7 @@ class LocalLedgerSimulator {
             journalEntryId: openingJournalId,
             accountId: treasuryId,
             direction: 'Debit',
-            amountMinorUnits: 100_000_00,
+            amountMinorUnits: 1_000_000_00,
             currency: 'USD',
             createdAtUtc: now,
           },
@@ -125,6 +149,105 @@ class LocalLedgerSimulator {
     ];
 
     this.outbox = [];
+
+    this.seedTransfer({
+      idempotencyKey: 'seed-tx-001',
+      sourceAccountId: treasuryId,
+      destinationAccountId: escrowId,
+      amountMinorUnits: 250_00,
+      currency: 'USD',
+      referenceId: 'SEED-TX-001',
+      description: 'Seeded escrow allocation',
+    });
+    this.seedTransfer({
+      idempotencyKey: 'seed-tx-002',
+      sourceAccountId: treasuryId,
+      destinationAccountId: settlementId,
+      amountMinorUnits: 500_00,
+      currency: 'USD',
+      referenceId: 'SEED-TX-002',
+      description: 'Seeded merchant settlement',
+    });
+    this.seedTransfer({
+      idempotencyKey: 'seed-tx-003',
+      sourceAccountId: settlementId,
+      destinationAccountId: feesId,
+      amountMinorUnits: 15_00,
+      currency: 'USD',
+      referenceId: 'SEED-TX-003',
+      description: 'Seeded platform fee',
+    });
+  }
+
+  private seedTransfer(req: PostTransferRequest): void {
+    const src = this.accounts.find((a) => a.id === req.sourceAccountId);
+    const dst = this.accounts.find((a) => a.id === req.destinationAccountId);
+    if (!src || !dst) return;
+
+    src.balanceMinorUnits -= req.amountMinorUnits;
+    src.version += 1;
+    dst.balanceMinorUnits += req.amountMinorUnits;
+    dst.version += 1;
+
+    const now = new Date().toISOString();
+    const journalId = makeId();
+    const journal: JournalEntry = {
+      id: journalId,
+      referenceId: req.referenceId ?? `TX-${journalId.slice(0, 8).toUpperCase()}`,
+      idempotencyKey: req.idempotencyKey,
+      description: req.description ?? 'Seeded transfer',
+      createdAtUtc: now,
+      entries: [
+        {
+          id: makeId(),
+          journalEntryId: journalId,
+          accountId: src.id,
+          direction: 'Credit',
+          amountMinorUnits: req.amountMinorUnits,
+          currency: req.currency,
+          createdAtUtc: now,
+        },
+        {
+          id: makeId(),
+          journalEntryId: journalId,
+          accountId: dst.id,
+          direction: 'Debit',
+          amountMinorUnits: req.amountMinorUnits,
+          currency: req.currency,
+          createdAtUtc: now,
+        },
+      ],
+    };
+    this.journals.unshift(journal);
+
+    this.outbox.unshift({
+      id: makeId(),
+      eventType: 'TransferPosted',
+      aggregateId: journalId,
+      payload: JSON.stringify({
+        JournalEntryId: journalId,
+        IdempotencyKey: req.idempotencyKey,
+        SourceAccountId: src.id,
+        DestinationAccountId: dst.id,
+        AmountMinorUnits: req.amountMinorUnits,
+        Currency: req.currency,
+      }),
+      status: 'Published',
+      retryCount: 0,
+      lastError: null,
+      createdAtUtc: now,
+      publishedAtUtc: now,
+    });
+
+    this.idempotencyMap.set(req.idempotencyKey, {
+      hash: canonicalHash(req),
+      result: {
+        status: 'Completed',
+        journalEntryId: journalId,
+        sourceBalanceMinorUnits: src.balanceMinorUnits,
+        destinationBalanceMinorUnits: dst.balanceMinorUnits,
+      },
+    });
   }
 
   getAccounts(): Account[] {
@@ -253,7 +376,7 @@ class LocalLedgerSimulator {
       return {
         httpStatus: 500,
         result: {
-          status: 'Conflict',
+          status: 'ServerError',
           journalEntryId: null,
           sourceBalanceMinorUnits: null,
           destinationBalanceMinorUnits: null,

@@ -2,6 +2,7 @@ export type TransferStatus =
   | 'Completed'
   | 'DuplicateReplayed'
   | 'Conflict'
+  | 'ServerError'
   | 'InsufficientFunds'
   | 'InvalidRequest'
   | 'IdempotencyKeyPayloadMismatch'
