@@ -72,7 +72,8 @@ public sealed class KafkaOutboxPublisher(
             {
                 BootstrapServers = _bootstrapServers,
                 Acks = Acks.All,
-                EnableIdempotence = true
+                EnableIdempotence = true,
+                MessageTimeoutMs = 2000
             };
             _producer = new ProducerBuilder<string, string>(config).Build();
             return _producer;
