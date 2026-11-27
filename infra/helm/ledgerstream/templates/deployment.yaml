@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-api
+  labels:
+    app.kubernetes.io/name: ledgerstream-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ledgerstream-api
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ledgerstream-api
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: api
+          image: "{{ .Values.image.api.repository }}:{{ .Values.image.api.tag }}"
+          imagePullPolicy: {{ .Values.image.api.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: ConnectionStrings__Postgres
+              value: {{ .Values.env.ConnectionStrings__Postgres | quote }}
+            - name: Kafka__BootstrapServers
+              value: {{ .Values.env.Kafka__BootstrapServers | quote }}
+            - name: Kafka__Topic
+              value: {{ .Values.env.Kafka__Topic | quote }}
+            - name: OpenTelemetry__OtlpEndpoint
+              value: {{ .Values.env.OpenTelemetry__OtlpEndpoint | quote }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.resources.api | nindent 12 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-worker
+  labels:
+    app.kubernetes.io/name: ledgerstream-worker
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ledgerstream-worker
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ledgerstream-worker
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      containers:
+        - name: worker
+          image: "{{ .Values.image.worker.repository }}:{{ .Values.image.worker.tag }}"
+          imagePullPolicy: {{ .Values.image.worker.pullPolicy }}
+          env:
+            - name: ConnectionStrings__Postgres
+              value: {{ .Values.env.ConnectionStrings__Postgres | quote }}
+            - name: Kafka__BootstrapServers
+              value: {{ .Values.env.Kafka__BootstrapServers | quote }}
+            - name: Kafka__Topic
+              value: {{ .Values.env.Kafka__Topic | quote }}
+            - name: OpenTelemetry__OtlpEndpoint
+              value: {{ .Values.env.OpenTelemetry__OtlpEndpoint | quote }}
+          resources:
+            {{- toYaml .Values.resources.worker | nindent 12 }}

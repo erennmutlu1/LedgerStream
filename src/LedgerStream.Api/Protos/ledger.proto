@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+option csharp_namespace = "LedgerStream.Api.Grpc";
+
+package ledgerstream.v1;
+
+service LedgerGateway {
+  rpc PostTransfer (PostTransferRequest) returns (PostTransferResponse);
+  rpc Reconcile (ReconcileRequest) returns (ReconcileResponse);
+}
+
+message PostTransferRequest {
+  string idempotency_key = 1;
+  string source_account_id = 2;
+  string destination_account_id = 3;
+  int64 amount_minor_units = 4;
+  string currency = 5;
+  string reference_id = 6;
+  string description = 7;
+}
+
+message PostTransferResponse {
+  string status = 1;
+  string journal_entry_id = 2;
+  int64 source_balance_minor_units = 3;
+  int64 destination_balance_minor_units = 4;
+  string error_message = 5;
+}
+
+message ReconcileRequest {}
+
+message AccountDrift {
+  string account_id = 1;
+  string code = 2;
+  string name = 3;
+  string currency = 4;
+  int64 stored_balance_minor_units = 5;
+  int64 computed_ledger_sum_minor_units = 6;
+  int64 drift_minor_units = 7;
+}
+
+message ReconcileResponse {
+  string generated_at_utc = 1;
+  int32 accounts_checked = 2;
+  int32 journal_entries_checked = 3;
+  int64 total_debits_minor_units = 4;
+  int64 total_credits_minor_units = 5;
+  int64 net_ledger_drift_minor_units = 6;
+  bool is_balanced = 7;
+  repeated AccountDrift drifted_accounts = 8;
+}
