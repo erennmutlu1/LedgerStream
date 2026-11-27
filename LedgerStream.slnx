@@ -1,5 +1,14 @@
 <Solution>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/LedgerStream.Benchmarks/LedgerStream.Benchmarks.csproj" />
+  </Folder>
   <Folder Name="/src/">
+    <Project Path="src/LedgerStream.Api/LedgerStream.Api.csproj" />
     <Project Path="src/LedgerStream.Core/LedgerStream.Core.csproj" />
+    <Project Path="src/LedgerStream.Infrastructure/LedgerStream.Infrastructure.csproj" />
+    <Project Path="src/LedgerStream.Worker/LedgerStream.Worker.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/LedgerStream.Tests/LedgerStream.Tests.csproj" />
   </Folder>
 </Solution>
