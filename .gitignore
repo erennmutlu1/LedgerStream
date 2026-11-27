@@ -1,0 +1,14 @@
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
+BenchmarkDotNet.Artifacts/
+TestResults/
+node_modules/
+frontend/dist/
+.env
+*.db
+*.db-shm
+*.db-wal
